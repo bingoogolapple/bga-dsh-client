@@ -82,24 +82,43 @@ if [[ "$variant" == "bundled" || "$variant" == "two" ]]; then
   BUNDLE_EXTRA=(--config '{"bundle":{"resources":{"resources/runtime":"runtime"}}}')
 fi
 
-# Intel runner 上，Tauri 为布置 DMG 挂载的可写映像在卸载时曾超时。
-# 先在普通目录放好 .app 和 Applications 链接，再直接生成只读压缩映像。
-build_intel_dmg() (
-  local app="$1" out_dir="$2" variant="$3"
+# SECONDS 是 Bash 3.2 内置计时器；命令失败时也记录耗时并返回原退出码。
+run_timed() {
+  local label="$1" started=$SECONDS status
+  shift
+  printf '[build-release] start %s\n' "$label"
+  if "$@"; then
+    status=0
+  else
+    status=$?
+  fi
+  printf '[build-release] finish %s elapsed=%ss status=%s\n' "$label" "$((SECONDS - started))" "$status"
+  return "$status"
+}
+
+stage_macos_app() {
+  # 显式串联命令：run_timed 为捕获退出码而使用 if，不能依赖函数内的 set -e。
+  mkdir "$2/payload" &&
+    ditto "$1" "$2/payload/${1##*/}" &&
+    ln -s /Applications "$2/payload/Applications"
+}
+
+# 两种 Mac 架构都先由 Tauri 编译、签名 .app，再从普通目录生成只读 ULFO 映像。
+# 这条流程避免为布置 DMG 而挂载可写映像，且仅在校验通过后归档 .app 与 DMG。
+build_staged_macos_dmg() (
+  local app="$1" out_dir="$2" variant="$3" dmg_arch="$4"
   local app_name="${app##*/}"
   local product="${app_name%.app}"
   local version staging dmg suffix=""
   version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
   if [[ "$variant" == "bundled" ]]; then suffix="-bundled"; fi
-  dmg="${product}_${version}_x64${suffix}.dmg"
+  dmg="${product}_${version}_${dmg_arch}${suffix}.dmg"
   staging="$(mktemp -d "$out_dir/.dmg.XXXXXXXX")"
   trap 'rm -rf "$staging"' EXIT
 
-  mkdir "$staging/payload"
-  ditto "$app" "$staging/payload/$app_name"
-  ln -s /Applications "$staging/payload/Applications"
-  hdiutil create -srcfolder "$staging/payload" -volname "$product" -fs HFS+ -format ULFO "$staging/$dmg"
-  hdiutil verify "$staging/$dmg"
+  run_timed "$variant / stage app" stage_macos_app "$app" "$staging"
+  run_timed "$variant / hdiutil create" hdiutil create -srcfolder "$staging/payload" -volname "$product" -fs HFS+ -format ULFO "$staging/$dmg"
+  run_timed "$variant / hdiutil verify" hdiutil verify "$staging/$dmg"
   mv "$staging/payload/$app_name" "$staging/$dmg" "$out_dir/"
 )
 
@@ -111,31 +130,33 @@ build_one() {
 
   echo "==> tauri build ($variant)…"
   local tauri_args=(build)
-  local intel_dmg=0
+  local dmg_arch=""
   if [[ "${TAURI_BUILD_VERBOSE:-0}" == 1 ]]; then
     tauri_args+=(--verbose)
   fi
   if [[ "$variant" == "bundled" ]]; then
     tauri_args+=("${BUNDLE_EXTRA[@]}")
   fi
-  if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "x86_64" ]]; then
-    intel_dmg=1
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    case "$(uname -m)" in
+      arm64) dmg_arch="aarch64" ;;
+      x86_64) dmg_arch="x64" ;;
+      *) echo "不支持的 macOS 架构: $(uname -m)" >&2; return 1 ;;
+    esac
     tauri_args+=(--bundles app)
   fi
-  npm run tauri -- "${tauri_args[@]}"
+  if [[ -n "$dmg_arch" ]]; then
+    run_timed "$variant / Tauri .app compile and sign" npm run tauri -- "${tauri_args[@]}"
+  else
+    npm run tauri -- "${tauri_args[@]}"
+  fi
 
   bundle_root="src-tauri/target/release/bundle"
-  if [[ "$intel_dmg" == 1 ]]; then
-    build_intel_dmg "$bundle_root/macos/DeepSeekHarness.app" "$out_dir" "$variant"
+  if [[ -n "$dmg_arch" ]]; then
+    build_staged_macos_dmg "$bundle_root/macos/DeepSeekHarness.app" "$out_dir" "$variant" "$dmg_arch"
     echo "==> 产物: $out_dir"
     ls -la "$out_dir"
     return
-  fi
-  if [[ -d "$bundle_root/macos" ]]; then
-    cp -R "$bundle_root/macos/"*.app "$out_dir/" 2>/dev/null || true
-  fi
-  if [[ -d "$bundle_root/dmg" ]]; then
-    cp "$bundle_root/dmg/"*.dmg "$out_dir/" 2>/dev/null || true
   fi
   if [[ -d "$bundle_root/nsis" ]]; then
     cp "$bundle_root/nsis/"*.exe "$out_dir/" 2>/dev/null || true
@@ -148,19 +169,10 @@ build_one() {
     cp "$bundle_root/appimage/"*.AppImage "$out_dir/" 2>/dev/null || true
   fi
   # Tauri v2 的产物名不可经配置覆盖，内置版用后缀区分：
-  #   dmg → DeepSeek..._0.0.2_aarch64-bundled.dmg；deb/appimage/exe 同理追加 -bundled
+  #   deb/appimage/exe 追加 -bundled；macOS 已在上方单独归档。
   if [[ "$variant" == "bundled" ]]; then
-    for f in "$out_dir/"*.dmg "$out_dir/"*.deb "$out_dir/"*.AppImage "$out_dir/"*.exe; do
+    for f in "$out_dir/"*.deb "$out_dir/"*.AppImage "$out_dir/"*.exe; do
       [[ -f "$f" ]] && mv "$f" "${f%.*}-bundled.${f##*.}"
-    done
-    # Tauri 用 UDZO(zlib-9) 压 dmg；LZFSE(ULFO) 压缩率更高（约 -8%），再压一遍。
-    # 注意 hdiutil -o 若路径不以 .dmg 结尾会自动补后缀，故用临时文件名再 mv。
-    for f in "$out_dir/"*-bundled.dmg; do
-      [[ -f "$f" ]] || continue
-      tmp="$out_dir/.ulfo-tmp.dmg"
-      hdiutil convert "$f" -format ULFO -o "$tmp" >/dev/null 2>&1 \
-        && mv -f "$tmp" "$f" \
-        && echo "  dmg 已转 ULFO（LZFSE）: $(du -h "$f" | cut -f1)"
     done
   fi
   echo "==> 产物: $out_dir"

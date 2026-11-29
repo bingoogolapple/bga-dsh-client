@@ -68,7 +68,7 @@ jobs:
   build:
     name: 构建 / ${{ matrix.platform }}
     needs: prepare
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.key == 'macos_intel' && 120 || 90 }}
     permissions:
       contents: read
       checks: write
@@ -210,21 +210,24 @@ jobs:
         shell: bash
         env:
           SENTRY_DSN: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.SENTRY_DSN || '' }}
-          # Tauri 仅在详细日志中输出 DMG 脚本的 stdout 和 stderr。
+          # 保留 Intel runner 上 .app 构建和签名的详细日志。
           TAURI_BUILD_VERBOSE: ${{ runner.os == 'macOS' && matrix.arch == 'x86_64' && '1' || '0' }}
         run: ./scripts/build-release.sh two
 
       - name: 整理安装包和 macOS ZIP
+        id: stage
         shell: bash
         env:
           PLATFORM: ${{ matrix.key }}
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
         run: |
+          TIMEFORMAT='整理安装包和 macOS ZIP 耗时：%3R 秒'
           if [[ "$RUNNER_OS" == Windows ]]; then
-            python scripts/release-artifacts.py stage "$PLATFORM" "$APP_VERSION" release-files
+            time python scripts/release-artifacts.py stage "$PLATFORM" "$APP_VERSION" release-files
           else
-            python3 scripts/release-artifacts.py stage "$PLATFORM" "$APP_VERSION" release-files
+            time python3 scripts/release-artifacts.py stage "$PLATFORM" "$APP_VERSION" release-files
           fi
+          printf 'upload_ready_at=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - name: 上传安装包
         id: upload
@@ -235,13 +238,20 @@ jobs:
           retention-days: 14
           compression-level: 0
           if-no-files-found: error
-      - name: 记录不可变的产物 ID
+      - name: 记录上传阶段耗时和不可变产物 ID
         id: artifact
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
         shell: bash
         env:
           PLATFORM: ${{ matrix.key }}
           ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          UPLOAD_READY_AT: ${{ steps.stage.outputs.upload_ready_at }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
         run: |
+          printf '上传安装包阶段耗时（含步骤切换）：%s 秒，结果：%s\n' "$(( $(date +%s) - UPLOAD_READY_AT ))" "$UPLOAD_OUTCOME"
+          if [[ "$UPLOAD_OUTCOME" != success ]]; then
+            exit 0
+          fi
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
           printf '%s=%s\n' "$PLATFORM" "$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
 
@@ -335,8 +345,10 @@ jobs:
         run: |
           $suffix = if ($env:VARIANT -eq 'bundled') { '-bundled' } else { '' }
           $installer = Join-Path $PWD "release-files/DeepSeekHarness_${env:APP_VERSION}_x64-setup${suffix}.exe"
+          $screenshot = Join-Path $env:GITHUB_WORKSPACE "screenshots/windows-x64-${env:VARIANT}.png"
           & ./scripts/smoke-windows-installer.ps1 -Installer $installer -Variant $env:VARIANT `
-            -AppVersion $env:APP_VERSION -NodeVersion $env:NODE_VERSION -BundledDshVersion $env:BUNDLED_DSH_VERSION
+            -AppVersion $env:APP_VERSION -NodeVersion $env:NODE_VERSION -BundledDshVersion $env:BUNDLED_DSH_VERSION `
+            -ScreenshotPath $screenshot
       - name: macOS 安装、ZIP 校验和冷启动
         if: runner.os == 'macOS'
         shell: bash
@@ -348,15 +360,25 @@ jobs:
           if [[ "$VARIANT" == bundled ]]; then suffix="-bundled"; fi
           dmg="$PWD/release-files/DeepSeekHarness_${APP_VERSION}_${DMG_ARCH}${suffix}.dmg"
           zip="$PWD/release-files/DeepSeek-Harness${suffix}-${ARCH}-v${APP_VERSION}.zip"
-          bash scripts/smoke-macos-installer.sh "$dmg" "$APP_VERSION" "" "$VARIANT" "$zip"
+          bash scripts/smoke-macos-installer.sh "$dmg" "$APP_VERSION" "$GITHUB_WORKSPACE/screenshots/macos-$ARCH-$VARIANT.png" "$VARIANT" "$zip"
       - name: Ubuntu 24.04 安装和冷启动
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          DSH_SCREENSHOT_PATH: ${{ github.workspace }}/screenshots/linux-x64-${{ matrix.variant }}.png
         run: |
           suffix=""
           if [[ "$VARIANT" == bundled ]]; then suffix="-bundled"; fi
           deb="$PWD/release-files/DeepSeekHarness_${APP_VERSION}_amd64${suffix}.deb"
           bash scripts/smoke-linux-installer.sh "$deb" "$VARIANT" "$APP_VERSION" "$NODE_VERSION" "$BUNDLED_DSH_VERSION"
+      - name: 保留实际客户端页面证据
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-page-${{ matrix.runner }}-${{ matrix.variant }}-${{ github.run_attempt }}
+          path: screenshots/
+          retention-days: 14
+          if-no-files-found: warn
 
   publish:
     name: 统一发布 GitHub Release
