@@ -188,7 +188,12 @@ def decide(api, run_id, attempt=None, *, apply=False):
 
     jobs = get_pages(api, f"{run_path}/attempts/{attempt}/jobs", field="jobs")
     blockers = []
-    if not has_provenance_step(jobs):
+    opted_in = has_provenance_step(jobs)
+    if not opted_in and attempt > 1:
+        # Some attempt listings omit successful jobs reused from the original run.
+        original_jobs = get_pages(api, f"{run_path}/attempts/1/jobs", field="jobs")
+        opted_in = has_provenance_step(original_jobs)
+    if not opted_in:
         blockers.append("The Release attempt predates the automatic retry workflow.")
     if attempt > MAX_RETRIES:
         blockers.append("The automatic retry limit has been reached.")

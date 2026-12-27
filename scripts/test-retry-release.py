@@ -75,6 +75,7 @@ class FixtureAPI:
             job(13, "Apple Silicon / smoke (plain)", "cancelled"),
             job(14, retry.PUBLISH_JOB, "skipped"),
         ]
+        self.original_jobs = deepcopy(self.jobs)
         self.annotations = {13: [QUEUE_FAILURE, QUEUE_NOTICE]}
         self.tag_sha = RELEASE_SHA
         self.ancestry = {"status": "ahead", "merge_base_commit": {"sha": RELEASE_SHA}}
@@ -90,6 +91,7 @@ class FixtureAPI:
             f"git/tags/{TAG_OBJECT}": {"object": {"type": "commit", "sha": self.tag_sha}},
             "branches/main": {"commit": {"sha": DEFAULT_SHA}},
             f"compare/{RELEASE_SHA}...{DEFAULT_SHA}?per_page=1": self.ancestry,
+            f"{RUN_PATH}/attempts/1/jobs{PAGES}": {"jobs": self.original_jobs},
             f"{RUN_PATH}/attempts/{self.run['run_attempt']}/jobs{PAGES}": {"jobs": self.jobs},
             **{f"check-runs/{check_id}/annotations{PAGES}": data for check_id, data in self.annotations.items()},
             **self.extra_responses,
@@ -197,11 +199,19 @@ class RetryPolicyTests(unittest.TestCase):
         self.assertIn("automatic retry limit", self.invoke(3, apply=True))
         self.assertEqual(self.api.posts, ["actions/jobs/13/rerun"])
 
+    def test_second_attempt_can_reuse_the_original_provenance_step(self):
+        self.api.run["run_attempt"] = 2
+        self.api.jobs.pop(0)
+        self.invoke(2, apply=True)
+        self.assertEqual(self.api.posts, ["actions/jobs/13/rerun"])
+        self.assertIn(f"{RUN_PATH}/attempts/1/jobs{PAGES}", self.api.calls)
+
     def test_dry_run_reports_old_failure_without_enabling_retry(self):
         self.api.run["run_attempt"] = 6
         old_attempt = dict(self.api.run, run_attempt=4)
         historical_jobs = deepcopy(self.api.jobs)
         historical_jobs[0]["steps"] = []
+        self.api.original_jobs = historical_jobs
         self.api.extra_responses[f"{RUN_PATH}/attempts/4"] = old_attempt
         self.api.extra_responses[f"{RUN_PATH}/attempts/4/jobs{PAGES}"] = {"jobs": historical_jobs}
         output = self.invoke(4)

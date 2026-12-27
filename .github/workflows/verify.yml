@@ -7,12 +7,20 @@ on:
   workflow_dispatch:
     inputs:
       warm-cache:
-        description: 预热四平台发布缓存（在 main 上运行可供新标签复用，关闭则只做快速质量检查）
+        description: 预热四平台发布缓存（在 main 上运行可供新标签复用，留空 run_id 则默认跑快速质量检查）
         type: boolean
         default: false
+      run_id:
+        description: Release run ID to inspect without requesting a rerun
+        required: false
+        type: string
+      attempt:
+        description: Historical attempt to inspect (empty uses the latest)
+        required: false
+        type: string
 
 concurrency:
-  group: verify-${{ github.ref }}-${{ github.event_name }}-${{ inputs.warm-cache || false }}
+  group: verify-${{ github.ref }}-${{ github.event_name }}-${{ inputs.warm-cache || false }}-${{ inputs.run_id }}-${{ inputs.attempt }}
   # 避免后续无依赖变化的提交取消 main 上正在进行的预热。
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
@@ -24,11 +32,37 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
-      (github.event_name == 'workflow_dispatch' && !inputs.warm-cache)
+      (github.event_name == 'workflow_dispatch' && !inputs.warm-cache && inputs.run_id == '')
     permissions:
       contents: read
       checks: write
     uses: ./.github/workflows/quality.yml
+
+  inspect-release:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_id != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline release checks
+        run: bash scripts/check-release-ci.sh
+      - name: Inspect the selected Release attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.run_id }}
+          RELEASE_ATTEMPT: ${{ inputs.attempt }}
+        run: |
+          args=("$RELEASE_RUN_ID" --dry-run)
+          if [[ -n "$RELEASE_ATTEMPT" ]]; then
+            args+=(--attempt "$RELEASE_ATTEMPT")
+          fi
+          python3 scripts/retry-release.py "${args[@]}"
 
   # Linux x64 已由 quality 的 cargo test 编译并实际执行。
   cross-platform:

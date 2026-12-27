@@ -4,16 +4,6 @@ on:
   workflow_run:
     workflows: [Release]
     types: [completed]
-  workflow_dispatch:
-    inputs:
-      run_id:
-        description: Release run ID to inspect without requesting a rerun
-        required: true
-        type: string
-      attempt:
-        description: Historical attempt to inspect (empty uses the latest)
-        required: false
-        type: string
 
 permissions: {}
 
@@ -45,32 +35,3 @@ jobs:
           RELEASE_RUN_ID: ${{ github.event.workflow_run.id }}
           RELEASE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: python3 scripts/retry-release.py "$RELEASE_RUN_ID" --attempt "$RELEASE_ATTEMPT" --apply
-
-  dry-run:
-    if: >-
-      github.repository == 'bingoogolapple/bga-dsh-client' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.ref_type == 'branch' &&
-      github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      checks: read
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - name: Inspect the selected Release attempt
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_RUN_ID: ${{ inputs.run_id }}
-          RELEASE_ATTEMPT: ${{ inputs.attempt }}
-        run: |
-          args=("$RELEASE_RUN_ID" --dry-run)
-          if [[ -n "$RELEASE_ATTEMPT" ]]; then
-            args+=(--attempt "$RELEASE_ATTEMPT")
-          fi
-          python3 scripts/retry-release.py "${args[@]}"
