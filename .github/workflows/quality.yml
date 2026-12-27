@@ -24,7 +24,7 @@ jobs:
         run: bash scripts/check-release-ci.sh
       - uses: ./.github/actions/setup-build
         with:
-          cache-profile: debug
+          cache-profile: ${{ inputs.rust-tests && 'debug' || 'tools' }}
       - name: Rust format check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - name: Frontend lint

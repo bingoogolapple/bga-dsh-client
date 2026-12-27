@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       warm-cache:
-        description: 预热四平台发布缓存（在 main 上运行可供新标签复用，留空 run_id 则默认跑快速质量检查）
+        description: 预热四平台发布缓存（在 main 上运行可供新标签复用）
         type: boolean
         default: false
       run_id:
-        description: Release run ID to inspect without requesting a rerun
+        description: 只读回放指定 Release 的运行 ID（留空且不预热时运行快速检查）
         required: false
         type: string
       attempt:
-        description: Historical attempt to inspect (empty uses the latest)
+        description: 回放第几次尝试（留空时查看最近一次）
         required: false
         type: string
 
@@ -141,11 +141,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build
+        id: setup
         with:
           cache-profile: release
-      - name: 预热内置运行时
-        if: hashFiles('src-tauri/resources/runtime/runtime-manifest.json') == ''
-        run: node scripts/bundle-runtime.mjs
-      - name: 预热 Rust release 依赖
-        if: needs.cache-plan.outputs.rust == 'true'
-        run: npm run tauri -- build --no-bundle
+          setup-rust: ${{ needs.cache-plan.outputs.rust }}
+      - name: 预热或核对内置运行时
+        run: node scripts/bundle-runtime.mjs --if-needed
+      - name: 预热单元测试和发布依赖
+        if: needs.cache-plan.outputs.rust == 'true' && steps.setup.outputs.rust-hit != 'true'
+        shell: bash
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --no-run --locked
+          npm run tauri -- build --no-bundle
