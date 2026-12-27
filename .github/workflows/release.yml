@@ -84,7 +84,7 @@ jobs:
     with:
       platform: macos_arm
       build_runner: xcode-27
-      smoke_runner: macos-26
+      smoke_runner: macos-15
       app_version: ${{ needs.prepare.outputs.app_version }}
       node_ver: ${{ needs.prepare.outputs.node_ver }}
       dsh_version: ${{ needs.prepare.outputs.dsh_version }}

@@ -40,7 +40,7 @@ stage_macos_app() {
     ln -s /Applications "$2/payload/Applications"
 }
 
-# 两种 Mac 架构都先由 Tauri 打包并签名 .app，再从普通目录生成只读 UDZO 映像。
+# 两种 Mac 架构都先由 Tauri 打包并签名 .app，再从普通目录生成只读映像。
 # 这条流程避免为布置 DMG 而挂载可写映像，且仅在校验通过后归档 .app 与 DMG。
 build_staged_macos_dmg() (
   local app="$1" out_dir="$2" variant="$3" dmg_arch="$4"
@@ -53,10 +53,16 @@ build_staged_macos_dmg() (
   staging="$(mktemp -d "$out_dir/.dmg.XXXXXXXX")"
   trap 'rm -rf "$staging"' EXIT
 
+  # Intel 的内置版在托管 runner 上用低压缩 UDZO 节省时间。
+  # Apple Silicon 测得 ULFO 更小且更快，普通版也沿用原压缩格式。
+  local image_args=(-format ULFO)
+  if [[ "$dmg_arch" == x64 && "$variant" == bundled ]]; then
+    image_args=(-format UDZO -tgtimagekey zlib-level=1)
+  fi
   run_timed "$variant / stage app" stage_macos_app "$app" "$staging"
   run_timed "$variant / codesign verify" codesign --verify --strict "$staging/payload/$app_name"
-  run_timed "$variant / hdiutil create (UDZO)" hdiutil create -srcfolder "$staging/payload" \
-    -volname "$product" -fs HFS+ -format UDZO -tgtimagekey zlib-level=1 "$staging/$dmg"
+  run_timed "$variant / hdiutil create (${image_args[1]})" hdiutil create -srcfolder "$staging/payload" \
+    -volname "$product" -fs HFS+ "${image_args[@]}" "$staging/$dmg"
   run_timed "$variant / hdiutil verify" hdiutil verify "$staging/$dmg"
   printf '[build-release] %s DMG bytes=%s\n' "$variant" "$(stat -f %z "$staging/$dmg")"
   mv "$staging/payload/$app_name" "$staging/$dmg" "$out_dir/"

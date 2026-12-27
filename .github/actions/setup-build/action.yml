@@ -36,6 +36,9 @@ runs:
       with:
         workspaces: src-tauri
         shared-key: dsh-${{ inputs.cache-profile }}-${{ runner.os }}-${{ runner.arch }}
+        # Tags can read the default branch cache. Avoid spending minutes
+        # archiving a copy that other release tags cannot reuse.
+        save-if: ${{ github.ref_type != 'tag' }}
     - uses: actions/setup-node@v7
       with:
         node-version: '26'

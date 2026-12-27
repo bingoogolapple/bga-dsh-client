@@ -91,10 +91,11 @@ jobs:
           printf 'Commit `%s` · artifact `%s` · digest `%s`\n' "$GITHUB_SHA" "$ARTIFACT_ID" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
   smoke:
-    name: 冷启动 / ${{ inputs.platform }} / ${{ matrix.variant }}
+    name: 冷启动 / ${{ matrix.variant }}
     needs: build
-    # A rerun can use another Apple Silicon image without rebuilding the DMG.
-    runs-on: ${{ inputs.platform == 'macos_arm' && github.run_attempt != '1' && 'macos-15' || inputs.smoke_runner }}
+    # Prefer macOS 15 after repeated capacity failures on macOS 26. Try the
+    # other Apple Silicon pool once on retry, keeping the original artifact.
+    runs-on: ${{ inputs.platform == 'macos_arm' && github.run_attempt == '2' && 'macos-26' || inputs.smoke_runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
