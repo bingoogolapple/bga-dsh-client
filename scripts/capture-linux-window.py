@@ -34,7 +34,7 @@ def interface_kind(text):
         "onboarding": (
             "addanapikeytogetstarted", "添加一个apikey开始使用", "configurelater", "稍后配置",
         ),
-        "preview": ("previewnotice", "预览须知", "预览说明", "预览提示", "预览公告"),
+        "preview": ("previewnotice", "预览版说明", "预览须知", "预览说明", "预览提示", "预览公告"),
         "workspace": (
             "newsession", "newchat", "新会话", "新建会话", "whatcanihelpyouwith",
             "addworkspace", "添加工作区",

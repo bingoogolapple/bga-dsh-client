@@ -48,7 +48,7 @@ func containsDshInterface(_ url: URL) throws -> Bool {
         "describewhatyouwanttobuild", "描述你想要构建的内容",
     ]
     let onboarding = ["addanapikeytogetstarted", "添加一个apikey开始使用", "configurelater", "稍后配置"]
-    let preview = ["previewnotice", "预览须知", "预览说明", "预览提示", "预览公告"]
+    let preview = ["previewnotice", "预览版说明", "预览须知", "预览说明", "预览提示", "预览公告"]
     return (workspace + onboarding + preview).contains(where: labels.contains)
 }
 
