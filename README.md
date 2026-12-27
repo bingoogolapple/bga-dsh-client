@@ -129,7 +129,11 @@
 ```
 bga-dsh-client/
 ├── .github/workflows/
-│   └── release.yml               # 推送 tag 时自动构建并发布到 GitHub Releases
+│   ├── verify.yml                # 分支检查、缓存预热和故障回放
+│   ├── quality.yml               # 共享的代码检查和依赖审计
+│   ├── release.yml               # 汇总四平台产物，推送 tag 时发布
+│   ├── release-platform.yml      # 单平台构建和独立冷启动
+│   └── retry-release.yml         # 定向重试托管运行器故障
 ├── assets/
 │   ├── icon-source.svg           # 应用图标源文件（SVG）
 │   ├── icon-1024.png             # 应用图标（1024×1024 PNG）
@@ -207,10 +211,10 @@ pnpm two              # 一次出两个版本：普通版（plain）+ 捆绑版�
 用 GitHub CLI 手动运行 **Installer cold start**，选择要验证的分支：
 
 ```bash
-gh workflow run verify-dsh-startup.yml --ref develop
+gh workflow run verify-dsh-startup.yml --ref develop -f dsh_version=''
 ```
 
-工作流会构建 Windows x64 普通版和内置版、Intel macOS 普通版，在干净的 runner 上安装并启动客户端。通过后可从运行摘要或 **Artifacts** 下载客户端截图。工作流合入默认分支后，也可以在 GitHub Actions 页面点 **Run workflow** 选择分支运行。
+默认覆盖 Windows 和 Linux 的普通版与内置版。加上 `-f include_macos=true` 可同时验证两种 Mac 架构。这里将 `dsh_version` 留空，只测试默认启动。需要额外验证指定的 DSH 版本时，传入具体版本号。截图保存在运行的 **Artifacts** 中。
 
 ### 打包发布
 
@@ -233,7 +237,7 @@ gh workflow run verify-dsh-startup.yml --ref develop
    ./scripts/set-runtime-version.sh node v24.11.0 --dry-run  # 只预览，不实际修改
    ```
 
-3. 本地跑一次 `pnpm two` 确认能正常构建（可选，用于自测）。
+3. 在 GitHub Actions 上试跑 `gh workflow run release.yml --ref develop`，将 `develop` 换成待验证分支。手动运行会验证安装包，不会发布。
 4. 打一个版本 tag 并推送，例如：
 
    ```bash
@@ -241,9 +245,13 @@ gh workflow run verify-dsh-startup.yml --ref develop
    git push origin v0.0.2
    ```
 
-5. 推送后，**Release** 会构建四个平台的普通版和内置版，上传安装包和 macOS ZIP 为 Actions 产物，再用同一批文件校验完整性和冷启动。全部通过后，统一上传附件并公开 Release。
+5. 推送后，**Release** 在四个平台各编译一次，再分别打包普通版和内置版。每个平台上传安装包后立即启动自己的两项冷启动检查。通过全部 8 项冷启动、12 个附件校验、代码检查和依赖审计后，才会公开 Release。安装包在 Actions 保留 30 天，页面截图保留 14 天。
 
-发版前可用 `gh workflow run release.yml --ref develop` 运行同样的构建和验证。手动运行的安装包可在该次运行的 **Artifacts** 下载。
+### 发布缓存与故障恢复
+
+- `develop` 推送运行 Linux 快速检查，目标为 `main` 的 PR 还会编译另外三个平台。`main` 上的依赖或构建配置变化会触发缓存预热。也可以在打标签前运行 `gh workflow run verify.yml --ref main -f warm-cache=true`，等预热完成后再推标签。
+- **Retry Release runner failures** 只处理受信任的标签发布和 `main` 手动试跑。GitHub 明确报告运行器失联或未分配、所有失败均属于此类且发布步骤尚未开始时，最多自动重试两次。冷启动重试复用安装包，Apple Silicon 冷启动重试使用 `macos-15`。
+- 用 `gh workflow run verify.yml --ref main -f run_id=52068361376 -f attempt=4` 只读回放某次判定，省略 `attempt` 则查看最新一次。实际测试、审计或附件检查失败需要排查日志。详见[发布失败处理](docs/RETAG.md)。
 
 使用者始终从 [Releases](../../releases/latest) 页面下载最新版本。
 

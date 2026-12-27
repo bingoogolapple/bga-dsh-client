@@ -129,7 +129,11 @@ If you are a repo maintainer or want to modify and rebuild from source, read on.
 ```
 bga-dsh-client/
 ├── .github/workflows/
-│   └── release.yml               # auto-build & publish to GitHub Releases on tag push
+│   ├── verify.yml                # branch checks, cache warmup and failure review
+│   ├── quality.yml               # shared checks and dependency audit
+│   ├── release.yml               # collect artifacts and publish on tag push
+│   ├── release-platform.yml      # build and cold-start each platform independently
+│   └── retry-release.yml         # targeted retries for hosted runner failures
 ├── assets/
 │   ├── icon-source.svg           # app icon source (SVG)
 │   ├── icon-1024.png             # app icon (1024×1024 PNG)
@@ -207,10 +211,10 @@ The three release build modes:
 Use the GitHub CLI to run **Installer cold start** for the branch you want to verify:
 
 ```bash
-gh workflow run verify-dsh-startup.yml --ref develop
+gh workflow run verify-dsh-startup.yml --ref develop -f dsh_version=''
 ```
 
-The workflow builds both Windows x64 editions and the Intel macOS plain edition, then installs and starts each on a clean runner. Download the client screenshots from the run summary or **Artifacts** after the checks pass. Once the workflow reaches the default branch, you can also select a branch using **Run workflow** in GitHub Actions.
+This checks both editions on Windows and Linux. Add `-f include_macos=true` to cover both Mac architectures. An empty `dsh_version` tests default startup only. Supply a specific version to test that selection as well. Screenshots appear under **Artifacts**.
 
 ### Releasing
 
@@ -233,7 +237,7 @@ Releases go through GitHub Releases, flow:
    ./scripts/set-runtime-version.sh node v24.11.0 --dry-run  # preview only, no changes
    ```
 
-3. Run `pnpm two` locally to confirm the build works (optional, for self-testing).
+3. Run `gh workflow run release.yml --ref develop` on GitHub Actions, replacing `develop` with the branch to test. A manual run verifies both editions without publishing.
 4. Tag and push, e.g.:
 
    ```bash
@@ -241,9 +245,13 @@ Releases go through GitHub Releases, flow:
    git push origin v0.0.2
    ```
 
-5. After pushing, **Release** builds both editions on all four platforms and uploads the installers and macOS ZIPs as Actions artifacts. It checks the file list and cold-starts the same installers before uploading all assets and publishing the Release.
+5. **Release** compiles once per platform and packages the plain and bundled editions separately. Each platform starts its two cold-start checks once its installers are uploaded. Publication requires all eight cold starts, the exact set of 12 files, code checks and the dependency audit. Actions retains installers for 30 days and screenshots for 14 days.
 
-Before tagging, run the same build and verification with `gh workflow run release.yml --ref develop`. Download packages from **Artifacts** on the manual run.
+### Release caches and recovery
+
+- Pushes to `develop` run Linux checks. Pull requests targeting `main` also compile for the other three platforms. Changes to build inputs on `main` warm the release caches. To warm them manually, run `gh workflow run verify.yml --ref main -f warm-cache=true` and wait for completion before pushing the tag.
+- **Retry Release runner failures** handles trusted release tags and manual runs on `main`. It requests up to two targeted retries when GitHub confirms all failures were caused by a disconnected or unassigned hosted runner and publishing has not started. Cold-start retries reuse the same installers. Apple Silicon cold-start retries use `macos-15`.
+- To review a decision without rerunning any jobs, use `gh workflow run verify.yml --ref main -f run_id=52068361376 -f attempt=4`. Omit `attempt` for the latest attempt. Inspect the logs for failed tests, audits or artifact checks.
 
 Users always download the latest version from the [Releases](../../releases/latest) page.
 
