@@ -12,7 +12,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 // 内置运行时版本：全仓唯一定义点（build-release.sh 与 CI 按行提取）。
 // 升版本请用 ./scripts/set-runtime-version.sh。
 const NODE_VER = 'v26.13.1'
-const DSH_VERSION = '0.2.2-rc.3'
+const DSH_VERSION = '0.4.0-rc.1'
 const PNPM_VERSION = '11.25.0'
 
 // 交叉捆绑：RUNTIME_TARGET=win32|linux 时在异构主机上为指定平台组装运行时
@@ -198,11 +198,14 @@ console.log(`[bundle] manifest: ${join(runtimeRoot, 'runtime-manifest.json')}`)
 // 5) 瘦身（可选，默认开）：删测试/文档/类型/源码映射，压低安装包体积
 const TRIM = process.env.TRIM_RUNTIME !== '0'
 const SKIP_DIRS = new Set(['test', 'tests', '__tests__', 'benchmark', 'bench', 'examples', 'docs'])
+const dshPackagePrefix = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
 
 function walkRuntime(dir, skipDirs, fn) {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     const p = join(dir, e.name)
     if (e.isDirectory()) {
+      // dsh-doc 需要随包文档和插件模板中的 docs 目录。
+      if (e.name === 'docs' && dir.startsWith(dshPackagePrefix)) continue
       if (e.name !== 'node_modules' && skipDirs.has(e.name)) {
         rmSync(p, { recursive: true, force: true })
         continue
@@ -216,7 +219,9 @@ if (TRIM) {
   console.log('[bundle] 瘦身 runtime…')
   const rm = (p) => rmSync(p, { recursive: true, force: true })
   const dropFile = (p, name) => {
-    if (name.endsWith('.map') || name.endsWith('.d.ts') || name.endsWith('.md')) return rm(p)
+    if (name.endsWith('.map') || name.endsWith('.d.ts')) return rm(p)
+    // DSH 在运行时读取技能、提示词和参考资料中的 Markdown。
+    if (name.endsWith('.md') && !p.startsWith(dshPackagePrefix)) return rm(p)
     if (/^(README|CHANGELOG|SECURITY|CONTRIBUTING)/i.test(name)) return rm(p)
     if (/^\.(npmignore|gitignore|gitattributes|editorconfig|eslintrc|prettierrc|yarn-integrity|DS_Store)/.test(name)) return rm(p)
   }
