@@ -1,0 +1,176 @@
+name: Release platform
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      build_runner:
+        required: true
+        type: string
+      smoke_runner:
+        required: true
+        type: string
+      app_version:
+        required: true
+        type: string
+      node_ver:
+        required: true
+        type: string
+      dsh_version:
+        required: true
+        type: string
+      repeat_windows_plain:
+        type: boolean
+        default: false
+    secrets:
+      SENTRY_DSN:
+        required: false
+    outputs:
+      artifact_id:
+        description: Immutable ID of the tested installers
+        value: ${{ jobs.build.outputs.artifact_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建 / ${{ inputs.build_runner }}
+    runs-on: ${{ inputs.build_runner }}
+    timeout-minutes: ${{ inputs.platform == 'macos_intel' && 120 || 90 }}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+      - name: 平台单元测试
+        working-directory: src-tauri
+        run: cargo test --locked
+      - name: 平台静态检查
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: 构建双版本（plain + bundled）
+        shell: bash
+        env:
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          TAURI_BUILD_VERBOSE: ${{ inputs.platform == 'macos_intel' && '1' || '0' }}
+        run: ./scripts/build-release.sh two
+      - name: 整理安装包和 macOS ZIP
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          APP_VERSION: ${{ inputs.app_version }}
+        run: |
+          TIMEFORMAT='整理安装包和 macOS ZIP 耗时：%3R 秒'
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            time python scripts/release-artifacts.py stage "$PLATFORM" "$APP_VERSION" release-files
+          else
+            time python3 scripts/release-artifacts.py stage "$PLATFORM" "$APP_VERSION" release-files
+          fi
+
+      - name: 上传安装包
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ inputs.build_runner }}-${{ github.run_attempt }}
+          path: release-files
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+      - name: 记录构建来源和摘要
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          printf 'Commit `%s` · artifact `%s` · digest `%s`\n' "$GITHUB_SHA" "$ARTIFACT_ID" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: 冷启动 / ${{ inputs.platform }} / ${{ matrix.variant }}
+    needs: build
+    # A rerun can use another Apple Silicon image without rebuilding the DMG.
+    runs-on: ${{ inputs.platform == 'macos_arm' && github.run_attempt != '1' && 'macos-15' || inputs.smoke_runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(inputs.repeat_windows_plain && inputs.platform == 'windows' && '["plain","bundled","plain-2","plain-3"]' || '["plain","bundled"]') }}
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+      NODE_VERSION: ${{ inputs.node_ver }}
+      BUNDLED_DSH_VERSION: ${{ inputs.dsh_version }}
+      VARIANT: ${{ startsWith(matrix.variant, 'plain') && 'plain' || 'bundled' }}
+      ARCH: ${{ inputs.platform == 'macos_arm' && 'aarch64' || 'x86_64' }}
+      DMG_ARCH: ${{ inputs.platform == 'macos_arm' && 'aarch64' || 'x64' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: 绑定当前平台的产物
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          printf '%s / %s · artifact `%s` · %s %s · attempt %s\n' \
+            "$PLATFORM" "$VARIANT" "$ARTIFACT_ID" "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sw_vers >> "$GITHUB_STEP_SUMMARY"
+            case "$PLATFORM:$(uname -m)" in
+              macos_arm:arm64|macos_intel:x86_64) ;;
+              *) echo "Unexpected Mac architecture" >&2; exit 1 ;;
+            esac
+          fi
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: release-files
+          digest-mismatch: error
+      - uses: actions/setup-node@v7
+        if: env.VARIANT == 'plain'
+        with:
+          node-version: ${{ inputs.node_ver }}
+          package-manager-cache: false
+      - name: Windows 安装和冷启动
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $suffix = if ($env:VARIANT -eq 'bundled') { '-bundled' } else { '' }
+          $installer = Join-Path $PWD "release-files/DeepSeekHarness_${env:APP_VERSION}_x64-setup${suffix}.exe"
+          $screenshot = Join-Path $env:GITHUB_WORKSPACE "screenshots/windows-x64-${env:VARIANT}.png"
+          & ./scripts/smoke-windows-installer.ps1 -Installer $installer -Variant $env:VARIANT `
+            -AppVersion $env:APP_VERSION -NodeVersion $env:NODE_VERSION -BundledDshVersion $env:BUNDLED_DSH_VERSION `
+            -ScreenshotPath $screenshot
+      - name: macOS 安装、ZIP 校验和冷启动
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          suffix=""
+          if [[ "$VARIANT" == bundled ]]; then suffix="-bundled"; fi
+          dmg="$PWD/release-files/DeepSeekHarness_${APP_VERSION}_${DMG_ARCH}${suffix}.dmg"
+          zip="$PWD/release-files/DeepSeek-Harness${suffix}-${ARCH}-v${APP_VERSION}.zip"
+          bash scripts/smoke-macos-installer.sh "$dmg" "$APP_VERSION" "$GITHUB_WORKSPACE/screenshots/macos-$ARCH-$VARIANT.png" "$VARIANT" "$zip"
+      - name: Ubuntu 24.04 安装和冷启动
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          DSH_SCREENSHOT_PATH: ${{ github.workspace }}/screenshots/linux-x64-${{ matrix.variant }}.png
+        run: |
+          suffix=""
+          if [[ "$VARIANT" == bundled ]]; then suffix="-bundled"; fi
+          deb="$PWD/release-files/DeepSeekHarness_${APP_VERSION}_amd64${suffix}.deb"
+          bash scripts/smoke-linux-installer.sh "$deb" "$VARIANT" "$APP_VERSION" "$NODE_VERSION" "$BUNDLED_DSH_VERSION"
+      - name: 保留实际客户端页面证据
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-page-${{ inputs.platform }}-${{ matrix.variant }}-${{ github.run_attempt }}
+          path: screenshots/
+          retention-days: 14
+          if-no-files-found: error

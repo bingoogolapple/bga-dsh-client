@@ -24,31 +24,82 @@ if (TARGET && !['win32', 'linux'].includes(TARGET)) {
   throw new Error(`RUNTIME_TARGET 仅支持 win32 / linux（当前: ${TARGET}）`)
 }
 const ARCH = TARGET ? (process.env.TARGET_ARCH || 'x64') : process.arch === 'arm64' ? 'arm64' : 'x64'
-const IS_WIN = (TARGET ?? process.platform) === 'win32'
+const PLATFORM = TARGET ?? process.platform
+const IS_WIN = PLATFORM === 'win32'
 // Windows 官方分发为 zip（含顶层目录 node-v24.19.0-win-x64/）；darwin/linux 为 tar.gz（bin/node，需 strip）
-const PLAT = (TARGET ?? process.platform) === 'darwin' ? 'darwin' : IS_WIN ? 'win' : 'linux'
+const PLAT = IS_WIN ? 'win' : PLATFORM
 const TARBALL = `node-${NODE_VER}-${PLAT}-${ARCH}.${IS_WIN ? 'zip' : 'tar.gz'}`
 const URL = `https://nodejs.org/dist/${NODE_VER}/${TARBALL}`
 const SHASUMS_URL = `https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt`
+const TRIM = process.env.TRIM_RUNTIME !== '0'
 
 // Tauri bundle.resources 相对 src-tauri；运行时根目录必须以 runtime 子目录命名
 const runtimeRoot = join(root, 'src-tauri', 'resources', 'runtime')
 const nodeDir = join(runtimeRoot, 'nd')
 const runtimeDir = join(runtimeRoot, 'rt')
 const nodeBin = IS_WIN ? join(nodeDir, 'node.exe') : join(nodeDir, 'bin', 'node')
+const lockPath = join(runtimeDir, 'package-lock.json')
+const manifestPath = join(runtimeRoot, 'runtime-manifest.json')
+const modulesDir = join(runtimeDir, 'node_modules')
+const dshBin = join(modulesDir, '.bin', 'dsh')
+const dshBinWin = join(modulesDir, '.bin', 'dsh.cmd')
+const pnpmBin = join(modulesDir, '.bin', 'pnpm')
+const pnpmBinWin = join(modulesDir, '.bin', 'pnpm.cmd')
+// 打包后的应用使用 Node 直接执行这个入口。
+const binJs = join(modulesDir, '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+function sha256(file) {
+  return createHash('sha256').update(readFileSync(file)).digest('hex')
+}
+
+const dependencies = { '@deepseek-ai/dsh': DSH_VERSION, pnpm: PNPM_VERSION }
+const lockedPackages = readJson(lockPath)?.packages
+const lockMatches = Object.entries(dependencies).every(
+  ([name, version]) => lockedPackages?.['']?.dependencies?.[name] === version && lockedPackages?.[`node_modules/${name}`]?.version === version,
+)
+const previousManifest = readJson(manifestPath)
+const nodeMatches = previousManifest?.nodeVersion === NODE_VER
+  && previousManifest.nodeTarball === TARBALL
+  && previousManifest.platform === PLATFORM
+  && previousManifest.arch === ARCH
+  && /^[a-f0-9]{64}$/.test(previousManifest.nodeSha256)
+  && existsSync(nodeBin)
+const runtimeMatches = nodeMatches
+  && previousManifest.dshVersion === DSH_VERSION
+  && previousManifest.pnpmVersion === PNPM_VERSION
+  && previousManifest.trimmed === TRIM
+  && lockMatches
+  && previousManifest.lockSha256 === sha256(lockPath)
+  && [binJs, IS_WIN ? dshBinWin : dshBin, IS_WIN ? pnpmBinWin : pnpmBin].every(existsSync)
+if (process.argv.includes('--if-needed') && runtimeMatches) {
+  console.log(`[bundle] 复用 ${PLATFORM}-${ARCH} 运行时（Node ${NODE_VER} / dsh ${DSH_VERSION} / pnpm ${PNPM_VERSION}）`)
+  process.exit(0)
+}
+
 mkdirSync(nodeDir, { recursive: true })
 mkdirSync(runtimeDir, { recursive: true })
+rmSync(manifestPath, { force: true })
 
-// 1) 优先复用已有 Node；只有缺失或版本不匹配时才下载/解压。
+// 1) DSH 或 pnpm 更新时可复用同平台、同架构、已校验的 Node。
 const tarPath = join(nodeDir, TARBALL)
-let reuseNode = existsSync(nodeBin)
-if (reuseNode) {
+let reuseNode = nodeMatches && (TRIM || previousManifest.trimmed === false)
+if (reuseNode && !TARGET) {
   try {
-    reuseNode = execFileSync(nodeBin, ['--version'], { encoding: 'utf8' }).trim() === NODE_VER
+    const identity = execFileSync(nodeBin, ['-p', '[process.version, process.platform, process.arch].join("/")'], { encoding: 'utf8' })
+    reuseNode = identity.trim() === `${NODE_VER}/${PLATFORM}/${ARCH}`
   } catch {
     reuseNode = false
   }
 }
+let nodeSha256 = reuseNode ? previousManifest.nodeSha256 : undefined
 async function verifyNodeSha256(file) {
   const sums = await fetch(SHASUMS_URL)
   if (!sums.ok) throw new Error(`SHASUMS 下载失败: ${sums.status}`)
@@ -58,11 +109,12 @@ async function verifyNodeSha256(file) {
     .find((line) => line.trim().endsWith(`  ${TARBALL}`) || line.trim().endsWith(` *${TARBALL}`))
     ?.split(/\s+/)[0]
   if (!expected) throw new Error(`SHASUMS256.txt 中找不到 ${TARBALL}`)
-  const actual = createHash('sha256').update(readFileSync(file)).digest('hex')
+  const actual = sha256(file)
   if (actual !== expected.toLowerCase()) {
     throw new Error(`Node tarball SHA-256 校验失败：期望 ${expected}，实际 ${actual}`)
   }
   console.log('[bundle] Node SHA-256 校验通过')
+  return actual
 }
 if (!reuseNode && !existsSync(tarPath)) {
   console.log(`[bundle] 下载 Node ${NODE_VER} (${PLAT}-${ARCH})… ${URL}`)
@@ -70,12 +122,12 @@ if (!reuseNode && !existsSync(tarPath)) {
   if (!res.ok || !res.body) throw new Error(`下载失败: ${res.status}`)
   const tmpTar = `${tarPath}.part`
   await pipeline(Readable.fromWeb(res.body), createWriteStream(tmpTar))
-  await verifyNodeSha256(tmpTar)
+  nodeSha256 = await verifyNodeSha256(tmpTar)
   rmSync(tarPath, { force: true })
   renameSync(tmpTar, tarPath)
 } else if (!reuseNode) {
   console.log('[bundle] Node tarball 已存在，复核官方 SHASUM…')
-  await verifyNodeSha256(tarPath)
+  nodeSha256 = await verifyNodeSha256(tarPath)
 }
 
 // 2) 解压 Node（复用时完全跳过）。
@@ -107,42 +159,30 @@ if (!existsSync(nodeBin)) throw new Error('Node 解压失败')
 // 3) 可复现安装：提交的 package.json + lockfile 精确锁定 dsh 与 pnpm，npm ci 安装
 writeFileSync(
   join(runtimeDir, 'package.json'),
-  JSON.stringify({ name: 'dsh-client-runtime', private: true, dependencies: { '@deepseek-ai/dsh': DSH_VERSION, pnpm: PNPM_VERSION } }, null, 2) + '\n',
+  JSON.stringify({ name: 'dsh-client-runtime', private: true, dependencies }, null, 2) + '\n',
 )
-// Always refresh the lockfile from the exact package.json before installation.
-// This prevents a stale checked-in lock from silently installing a different
-// runtime after NODE/DSH/PNPM version bumps. npm ci then makes the actual tree
-// reproducible and fails fast when the lock is inconsistent.
-console.log(`[bundle] 生成/校验 package-lock.json…`)
 const npmCli = IS_WIN
   ? join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js')
   : join(nodeDir, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
 // 交叉捆绑时用本机 node 执行 npm-cli.js（node.exe 无法在 mac 上运行）；本机模式用捆绑 node
 const npmRunner = TARGET ? process.execPath : nodeBin
-const targetFlags = TARGET ? ['--os=' + (TARGET === 'win32' ? 'win32' : TARGET), '--cpu=' + ARCH] : []
+const targetFlags = TARGET ? ['--os=' + PLATFORM, '--cpu=' + ARCH] : []
 // macOS runner 上 v8 默认堆上限仅 ~2GB，npm 安装 dsh 依赖树时会 OOM
 // （Ineffective mark-compacts near heap limit），故显式提到 4GB（与
 // Ubuntu 16GB runner 的 v8 动态上限相当；机器内存足够，堆不会真正用满）。
-execFileSync(
-  npmRunner,
-  [npmCli, 'install', '--package-lock-only', '--prefix', runtimeDir, '--no-audit', '--no-fund', '--ignore-scripts', ...targetFlags],
-  { stdio: 'inherit', env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=4096' } },
-)
+const npmOptions = { stdio: 'inherit', env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=4096' } }
+const npmFlags = ['--prefix', runtimeDir, '--no-audit', '--no-fund', '--ignore-scripts', ...targetFlags]
+if (!lockMatches) {
+  // 保留旧锁中的传递依赖，只在缺少锁或直接依赖版本变化时重新解析。
+  // 清除旧平台安装的 node_modules，避免 npm 据此缩窄锁里的可选原生依赖。
+  rmSync(modulesDir, { recursive: true, force: true })
+  console.log('[bundle] 更新 package-lock.json…')
+  execFileSync(npmRunner, [npmCli, 'install', '--package-lock-only', ...npmFlags], npmOptions)
+}
 console.log(`[bundle] npm ci @deepseek-ai/dsh@${DSH_VERSION} + pnpm@${PNPM_VERSION}（--ignore-scripts）…`)
-execFileSync(
-  npmRunner,
-  [npmCli, 'ci', '--prefix', runtimeDir, '--no-audit', '--no-fund', '--ignore-scripts', ...targetFlags],
-  { stdio: 'inherit', env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=4096' } },
-)
-
-const dshBin = join(runtimeDir, 'node_modules', '.bin', 'dsh')
-const dshBinWin = join(runtimeDir, 'node_modules', '.bin', 'dsh.cmd')
-const pnpmBin = join(runtimeDir, 'node_modules', '.bin', 'pnpm')
-const pnpmBinWin = join(runtimeDir, 'node_modules', '.bin', 'pnpm.cmd')
+execFileSync(npmRunner, [npmCli, 'ci', ...npmFlags], npmOptions)
 if (!existsSync(dshBin) && !existsSync(dshBinWin)) throw new Error('dsh 安装失败')
 if (!existsSync(pnpmBin) && !existsSync(pnpmBinWin)) throw new Error('pnpm 安装失败')
-// dsh 的 lib/bin.js 是 node 直接执行入口（hub 同样布局）
-const binJs = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
 if (!existsSync(binJs)) throw new Error(`找不到 dsh lib/bin.js：${binJs}`)
 console.log(`[bundle] OK: node=${nodeBin} dsh=${binJs}`)
 
@@ -169,34 +209,7 @@ if (TARGET === 'win32') {
   console.log(`[bundle] 交叉捆绑：为 ${added} 个 .bin 条目生成 Windows .cmd shim`)
 }
 
-// 4) 运行时 manifest：受控构建输入
-const previousManifestPath = join(runtimeRoot, 'runtime-manifest.json')
-let nodeSha256 = null
-if (reuseNode && existsSync(previousManifestPath)) {
-  try {
-    nodeSha256 = JSON.parse(readFileSync(previousManifestPath, 'utf8')).nodeSha256 ?? null
-  } catch {
-    nodeSha256 = null
-  }
-}
-if (!nodeSha256) {
-  nodeSha256 = createHash('sha256').update(readFileSync(tarPath)).digest('hex')
-}
-const manifest = {
-  nodeVersion: NODE_VER,
-  nodeTarball: TARBALL,
-  nodeSha256,
-  dshVersion: DSH_VERSION,
-  pnpmVersion: PNPM_VERSION,
-  platform: TARGET ?? process.platform,
-  arch: ARCH,
-  generatedAt: new Date().toISOString(),
-}
-writeFileSync(join(runtimeRoot, 'runtime-manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
-console.log(`[bundle] manifest: ${join(runtimeRoot, 'runtime-manifest.json')}`)
-
-// 5) 瘦身（可选，默认开）：删测试/文档/类型/源码映射，压低安装包体积
-const TRIM = process.env.TRIM_RUNTIME !== '0'
+// 4) 瘦身（可选，默认开）：删测试/文档/类型/源码映射，压低安装包体积
 const SKIP_DIRS = new Set(['test', 'tests', '__tests__', 'benchmark', 'bench', 'examples', 'docs'])
 const dshPackagePrefix = join(runtimeDir, 'node_modules', '@deepseek-ai', 'dsh')
 
@@ -273,4 +286,18 @@ if (TRIM) {
   }
 }
 
+// 5) 仅在安装和裁剪成功后刷新 manifest，避免中断的运行时被后续打包复用。
+const manifest = {
+  nodeVersion: NODE_VER,
+  nodeTarball: TARBALL,
+  nodeSha256,
+  dshVersion: DSH_VERSION,
+  pnpmVersion: PNPM_VERSION,
+  platform: PLATFORM,
+  arch: ARCH,
+  lockSha256: sha256(lockPath),
+  trimmed: TRIM,
+  generatedAt: new Date().toISOString(),
+}
+writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
 console.log(`[bundle] 完成：${runtimeRoot}`)

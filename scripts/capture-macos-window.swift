@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -60,6 +61,14 @@ let candidate = output.deletingLastPathComponent()
     .appendingPathComponent("dsh-capture-\(UUID().uuidString).png")
 let files = FileManager.default
 var lastError = "No visible client window"
+
+// A fully occluded WebView may stop painting on a hosted macOS desktop.
+// Only bring the verified test process forward on an Actions runner.
+if ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
+   let target = NSRunningApplication(processIdentifier: pid_t(pid)),
+   target.bundleIdentifier == "cn.bingoogolapple.dsh" {
+    _ = target.activate(options: [])
+}
 
 // WebKit may still be loading the embedded UI when the HTTP probe succeeds.
 for _ in 0..<20 {

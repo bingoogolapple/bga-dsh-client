@@ -27,7 +27,6 @@ jobs:
       app_version: ${{ steps.versions.outputs.app_version }}
       node_ver: ${{ steps.versions.outputs.node_ver }}
       dsh_version: ${{ steps.versions.outputs.dsh_version }}
-      pnpm_version: ${{ steps.versions.outputs.pnpm_version }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -58,206 +57,83 @@ jobs:
           runtime = Path("scripts/bundle-runtime.mjs").read_text()
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"app_version={version}", file=output)
-              for key in ("NODE_VER", "DSH_VERSION", "PNPM_VERSION"):
+              for key in ("NODE_VER", "DSH_VERSION"):
                   match = re.search(rf"^const {key} = '([^'\r\n]+)'$", runtime, re.M)
                   if not match:
                       raise SystemExit(f"Missing {key} in bundle-runtime.mjs")
                   print(f"{key.lower()}={match[1]}", file=output)
           print(f"Application version: {version}")
 
-  build:
-    name: 构建 / ${{ matrix.platform }}
-    needs: prepare
-    timeout-minutes: ${{ matrix.key == 'macos_intel' && 120 || 90 }}
+      - name: 记录本次发布来源
+        run: |
+          printf 'Ref `%s` · commit `%s` · attempt %s\n' "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+
+  quality:
+    uses: ./.github/workflows/quality.yml
     permissions:
       contents: read
       checks: write
-    outputs:
-      macos_arm: ${{ steps.artifact.outputs.macos_arm }}
-      macos_intel: ${{ steps.artifact.outputs.macos_intel }}
-      linux: ${{ steps.artifact.outputs.linux }}
-      windows: ${{ steps.artifact.outputs.windows }}
-    # 平台矩阵：xcode-27 为 Apple Silicon（arm64），macos-26-intel 为 Intel（x86_64），
-    # ubuntu-26.04 为 Linux（x64，产出 deb），windows-2025 为 Win x64（产出 NSIS exe）。
-    # 每平台均构建 plain + bundled 双版本（见「构建双版本」步骤）。
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: xcode-27
-            key: macos_arm
-            arch: aarch64
-          - platform: macos-26-intel
-            key: macos_intel
-            arch: x86_64
-          - platform: ubuntu-26.04
-            key: linux
-            arch: x86_64
-          - platform: windows-2025
-            key: windows
-            arch: x86_64
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - name: 检出源码
-        uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
+    with:
+      rust-tests: false
 
-      # Linux 打包的系统依赖（Tauri v2 官方清单）：webkit2gtk-4.1 + GTK3 + tray + 图标渲染，
-      # 以及 xdg-utils（linuxdeploy/AppImage 及部分打包脚本需要）。仅 ubuntu 需要
-      # （Windows runner 预装 WebView2 与 MSVC 工具链，无需额外安装）。
-      # tray 使用 Ubuntu 提供的 libayatana-appindicator3-dev。
-      - name: 安装 Linux 系统依赖
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libayatana-appindicator3-dev librsvg2-dev patchelf libsoup-3.0-dev xdg-utils
+  # Keep separate call sites so each platform starts testing as soon as its
+  # own upload completes, and each returns a distinct immutable artifact ID.
+  macos_arm:
+    needs: prepare
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      platform: macos_arm
+      build_runner: xcode-27
+      smoke_runner: macos-26
+      app_version: ${{ needs.prepare.outputs.app_version }}
+      node_ver: ${{ needs.prepare.outputs.node_ver }}
+      dsh_version: ${{ needs.prepare.outputs.dsh_version }}
+    secrets:
+      SENTRY_DSN: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.SENTRY_DSN || '' }}
 
-      - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          # 与根目录 rust-toolchain.toml 同步，确保组件装入 cargo 实际使用的工具链。
-          toolchain: '1.100.0'
-          components: rustfmt, clippy
+  macos_intel:
+    needs: prepare
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      platform: macos_intel
+      build_runner: macos-26-intel
+      smoke_runner: macos-26-intel
+      app_version: ${{ needs.prepare.outputs.app_version }}
+      node_ver: ${{ needs.prepare.outputs.node_ver }}
+      dsh_version: ${{ needs.prepare.outputs.dsh_version }}
+    secrets:
+      SENTRY_DSN: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.SENTRY_DSN || '' }}
 
-      - name: 缓存 Cargo 构建产物
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
+  linux:
+    needs: prepare
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      platform: linux
+      build_runner: ubuntu-26.04
+      smoke_runner: ubuntu-24.04
+      app_version: ${{ needs.prepare.outputs.app_version }}
+      node_ver: ${{ needs.prepare.outputs.node_ver }}
+      dsh_version: ${{ needs.prepare.outputs.dsh_version }}
+    secrets:
+      SENTRY_DSN: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.SENTRY_DSN || '' }}
 
-      - name: 安装 Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '26'
-
-      - name: 安装 pnpm
-        # 从根目录 package.json 读取构建工具版本，并按 pnpm-lock.yaml 缓存 store。
-        uses: pnpm/setup@v3.2.0
-        with:
-          cache: true
-          install: false
-
-      - name: 安装依赖
-        run: pnpm install --frozen-lockfile
-
-      # 内置 Node.js 运行时缓存：key 由版本常量 + 架构 + 生成脚本内容决定，
-      # 命中直接用；未命中则本次生成后存入。注意不设 restore-keys 兜底，
-      # 避免恢复出旧版本 runtime——版本漂移时 build-release.sh 会比较 manifest 重建。
-      # key 必须含 matrix.platform：darwin-x64 与 linux-x64 的 arch 都是 x86_64，
-      # 不带平台会互相抢同一个缓存键（每次各白重建一轮）+ 依赖时序互相覆盖。
-      - name: 缓存内置 Node.js 运行时
-        # Node24 runtime 版本
-        uses: actions/cache@v6
-        with:
-          path: src-tauri/resources/runtime
-          key: dsh-runtime-${{ matrix.platform }}-${{ matrix.arch }}-${{ needs.prepare.outputs.node_ver }}-${{ needs.prepare.outputs.dsh_version }}-${{ needs.prepare.outputs.pnpm_version }}-${{ hashFiles('scripts/bundle-runtime.mjs') }}
-
-      - name: 运行 Rust 单元测试
-        working-directory: src-tauri
-        run: cargo test --locked
-
-      - name: 依赖安全审计（cargo audit）
-        # 官方最新 tag 仍用已弃用的 node20 runtime，故锁定到 main 分支上已
-        # 升级 node24 runtime 的 commit（官方发新版 tag 后可切回 @vX）。
-        uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # Cargo.lock 位于 src-tauri/ 下（Tauri 工程），不在仓库根目录
-          working-directory: src-tauri
-          # 忽略以下 17 个「无维护/unsound」类 informational 警告（均为 Tauri v2
-          # 上游锁定依赖，应用层无法升级，升级 Tauri 后应随之移除）：
-          #  - RUSTSEC-2024-0413/0416/0412/0418/0411/0417/0414/0415/0420/0419：
-          #    gtk-rs GTK3 bindings（atk/gdk/gtk/gdkx11/gdkwayland 等），Tauri 在
-          #    Linux 依赖 webkit2gtk-4.1 引入，官方未提供可替换的 GTK4 绑定
-          #  - RUSTSEC-2024-0370：proc-macro-error（gtk3-macros 传递依赖）
-          #  - RUSTSEC-2025-0081/0075/0080/0100/0098：unic-*（urlpattern → tauri-utils 传递依赖）
-          #  - RUSTSEC-2024-0429：glib VariantStrIter 内存安全（需 >=0.20，但 gtk 0.18
-          #    配套锁定 glib 0.18；本项目未使用该 API，风险不可达）
-          # 新出现的漏洞（vulnerabilities）不受影响，仍会失败阻止发布。
-          ignore: RUSTSEC-2024-0413,RUSTSEC-2024-0416,RUSTSEC-2024-0412,RUSTSEC-2024-0418,RUSTSEC-2024-0411,RUSTSEC-2024-0417,RUSTSEC-2024-0414,RUSTSEC-2024-0415,RUSTSEC-2024-0420,RUSTSEC-2024-0419,RUSTSEC-2024-0370,RUSTSEC-2025-0081,RUSTSEC-2025-0075,RUSTSEC-2025-0080,RUSTSEC-2025-0100,RUSTSEC-2025-0098,RUSTSEC-2024-0429
-
-      - name: 代码风格与静态检查
-        working-directory: src-tauri
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets --locked -- -D warnings
-
-      # 前端质量门禁：ESLint（含 XSS 相关规则）+ Prettier 格式校验。
-      # 原先只有 `node --check`（仅语法校验，查不出未定义变量、死代码、
-      # innerHTML 拼接等问题）。ui/ 虽无打包器，但脚本量已上千行，
-      # 需要真正的 lint 来兜住质量。依赖由「安装依赖」步骤的 pnpm install 提供。
-      - name: 前端代码检查（ESLint）
-        run: pnpm run lint
-
-      - name: 前端格式检查（Prettier）
-        run: pnpm run format:check
-
-      # ui/ 是纯静态前端（frontendDist: ../ui），无需单独构建；
-      # tauri build 按 runner 宿主架构自动产出对应架构产物。
-      # 双版本：plain（现状，无内置运行时）+ bundled（内置 Node.js，离线可用）。
-      # two 模式每轮构建后立即归档到 dist/release/{plain,bundled}，避免共用一个
-      # target/release/bundle 输出目录而互相覆盖；bundled 首跑会自动下载 Node 并
-      # npm ci 安装 dsh（scripts/bundle-runtime.mjs），产物命名加 -bundled 后缀区分。
-      # shell: bash —— build-release.sh 是 bash 脚本（Windows 走 Git Bash）。
-      #
-      # SENTRY_DSN：以环境变量注入，telemetry.rs 用 option_env! 在**编译期**读取。
-      # 未设置时编译出的二进制里遥测模块整体空转（不联网、不链接上报路径），
-      # 因此 fork 本仓库的人默认不会把数据发到作者的 Sentry 项目。
-      # 只有 push tag 的正式发布才注入（secrets 在 fork 的 PR 里不可用，
-      # 正好实现"仅官方发布版带遥测能力"）。
-      - name: 构建双版本（plain + bundled）
-        shell: bash
-        env:
-          SENTRY_DSN: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.SENTRY_DSN || '' }}
-          # 保留 Intel runner 上 .app 构建和签名的详细日志。
-          TAURI_BUILD_VERBOSE: ${{ runner.os == 'macOS' && matrix.arch == 'x86_64' && '1' || '0' }}
-        run: ./scripts/build-release.sh two
-
-      - name: 整理安装包和 macOS ZIP
-        id: stage
-        shell: bash
-        env:
-          PLATFORM: ${{ matrix.key }}
-          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
-        run: |
-          TIMEFORMAT='整理安装包和 macOS ZIP 耗时：%3R 秒'
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            time python scripts/release-artifacts.py stage "$PLATFORM" "$APP_VERSION" release-files
-          else
-            time python3 scripts/release-artifacts.py stage "$PLATFORM" "$APP_VERSION" release-files
-          fi
-          printf 'upload_ready_at=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
-
-      - name: 上传安装包
-        id: upload
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-${{ matrix.platform }}-${{ github.run_attempt }}
-          path: release-files
-          retention-days: 14
-          compression-level: 0
-          if-no-files-found: error
-      - name: 记录上传阶段耗时和不可变产物 ID
-        id: artifact
-        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
-        shell: bash
-        env:
-          PLATFORM: ${{ matrix.key }}
-          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          UPLOAD_READY_AT: ${{ steps.stage.outputs.upload_ready_at }}
-          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
-        run: |
-          printf '上传安装包阶段耗时（含步骤切换）：%s 秒，结果：%s\n' "$(( $(date +%s) - UPLOAD_READY_AT ))" "$UPLOAD_OUTCOME"
-          if [[ "$UPLOAD_OUTCOME" != success ]]; then
-            exit 0
-          fi
-          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
-          printf '%s=%s\n' "$PLATFORM" "$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+  windows:
+    needs: prepare
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      platform: windows
+      build_runner: windows-2025
+      smoke_runner: windows-2025
+      app_version: ${{ needs.prepare.outputs.app_version }}
+      node_ver: ${{ needs.prepare.outputs.node_ver }}
+      dsh_version: ${{ needs.prepare.outputs.dsh_version }}
+      repeat_windows_plain: ${{ inputs.repeat_windows_plain || false }}
+    secrets:
+      SENTRY_DSN: ${{ github.event_name == 'push' && github.ref_type == 'tag' && secrets.SENTRY_DSN || '' }}
 
   integrity:
     name: 校验四平台产物完整性
-    needs: [prepare, build]
+    needs: [prepare, macos_arm, macos_intel, linux, windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     outputs:
@@ -270,10 +146,10 @@ jobs:
         id: ids
         shell: bash
         env:
-          MAC_ARM: ${{ needs.build.outputs.macos_arm }}
-          MAC_INTEL: ${{ needs.build.outputs.macos_intel }}
-          LINUX: ${{ needs.build.outputs.linux }}
-          WINDOWS: ${{ needs.build.outputs.windows }}
+          MAC_ARM: ${{ needs.macos_arm.outputs.artifact_id }}
+          MAC_INTEL: ${{ needs.macos_intel.outputs.artifact_id }}
+          LINUX: ${{ needs.linux.outputs.artifact_id }}
+          WINDOWS: ${{ needs.windows.outputs.artifact_id }}
         run: |
           ids="$MAC_ARM,$MAC_INTEL,$LINUX,$WINDOWS"
           [[ "$ids" =~ ^[0-9]+,[0-9]+,[0-9]+,[0-9]+$ ]]
@@ -289,101 +165,10 @@ jobs:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
         run: python3 scripts/release-artifacts.py verify "$APP_VERSION" release-files
 
-  smoke:
-    name: 冷启动 / ${{ matrix.runner }} / ${{ matrix.variant }}
-    needs: [prepare, build, integrity]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [macos_arm, macos_intel, linux, windows]
-        variant: ${{ fromJSON(inputs.repeat_windows_plain && '["plain", "bundled", "plain-2", "plain-3"]' || '["plain", "bundled"]') }}
-        exclude:
-          - { platform: macos_arm, variant: plain-2 }
-          - { platform: macos_arm, variant: plain-3 }
-          - { platform: macos_intel, variant: plain-2 }
-          - { platform: macos_intel, variant: plain-3 }
-          - { platform: linux, variant: plain-2 }
-          - { platform: linux, variant: plain-3 }
-        include:
-          # 用 macOS 26 和 Ubuntu 24.04 验证新镜像构建的安装包能在上一代系统运行。
-          - platform: macos_arm
-            runner: macos-26
-            arch: aarch64
-            dmg_arch: aarch64
-          - platform: macos_intel
-            runner: macos-26-intel
-            arch: x86_64
-            dmg_arch: x64
-          - platform: linux
-            runner: ubuntu-24.04
-          - platform: windows
-            runner: windows-2025
-    env:
-      APP_VERSION: ${{ needs.prepare.outputs.app_version }}
-      NODE_VERSION: ${{ needs.prepare.outputs.node_ver }}
-      BUNDLED_DSH_VERSION: ${{ needs.prepare.outputs.dsh_version }}
-      VARIANT: ${{ startsWith(matrix.variant, 'plain') && 'plain' || 'bundled' }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.build.outputs[matrix.platform] }}
-          path: release-files
-          digest-mismatch: error
-      - uses: actions/setup-node@v7
-        if: env.VARIANT == 'plain'
-        with:
-          node-version: ${{ needs.prepare.outputs.node_ver }}
-          package-manager-cache: false
-      - name: Windows 安装和冷启动
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $suffix = if ($env:VARIANT -eq 'bundled') { '-bundled' } else { '' }
-          $installer = Join-Path $PWD "release-files/DeepSeekHarness_${env:APP_VERSION}_x64-setup${suffix}.exe"
-          $screenshot = Join-Path $env:GITHUB_WORKSPACE "screenshots/windows-x64-${env:VARIANT}.png"
-          & ./scripts/smoke-windows-installer.ps1 -Installer $installer -Variant $env:VARIANT `
-            -AppVersion $env:APP_VERSION -NodeVersion $env:NODE_VERSION -BundledDshVersion $env:BUNDLED_DSH_VERSION `
-            -ScreenshotPath $screenshot
-      - name: macOS 安装、ZIP 校验和冷启动
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          ARCH: ${{ matrix.arch }}
-          DMG_ARCH: ${{ matrix.dmg_arch }}
-        run: |
-          suffix=""
-          if [[ "$VARIANT" == bundled ]]; then suffix="-bundled"; fi
-          dmg="$PWD/release-files/DeepSeekHarness_${APP_VERSION}_${DMG_ARCH}${suffix}.dmg"
-          zip="$PWD/release-files/DeepSeek-Harness${suffix}-${ARCH}-v${APP_VERSION}.zip"
-          bash scripts/smoke-macos-installer.sh "$dmg" "$APP_VERSION" "$GITHUB_WORKSPACE/screenshots/macos-$ARCH-$VARIANT.png" "$VARIANT" "$zip"
-      - name: Ubuntu 24.04 安装和冷启动
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          DSH_SCREENSHOT_PATH: ${{ github.workspace }}/screenshots/linux-x64-${{ matrix.variant }}.png
-        run: |
-          suffix=""
-          if [[ "$VARIANT" == bundled ]]; then suffix="-bundled"; fi
-          deb="$PWD/release-files/DeepSeekHarness_${APP_VERSION}_amd64${suffix}.deb"
-          bash scripts/smoke-linux-installer.sh "$deb" "$VARIANT" "$APP_VERSION" "$NODE_VERSION" "$BUNDLED_DSH_VERSION"
-      - name: 保留实际客户端页面证据
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-page-${{ matrix.runner }}-${{ matrix.variant }}-${{ github.run_attempt }}
-          path: screenshots/
-          retention-days: 14
-          if-no-files-found: warn
-
   publish:
     name: 统一发布 GitHub Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [prepare, integrity, smoke]
+    needs: [prepare, integrity, quality]
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:

@@ -1,0 +1,48 @@
+name: Quality
+
+on:
+  workflow_call:
+    inputs:
+      rust-tests:
+        description: Run Linux Clippy and unit tests when the caller has no native build jobs
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  quality:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: 发布流程离线检查
+        run: bash scripts/check-release-ci.sh
+      - uses: ./.github/actions/setup-build
+        with:
+          cache-profile: debug
+      - name: Rust format check
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - name: Frontend lint
+        run: pnpm run lint
+      - name: Frontend format check
+        run: pnpm run format:check
+      - name: Rust lint
+        if: inputs.rust-tests
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Rust unit tests
+        if: inputs.rust-tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Dependency audit
+        uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: src-tauri
+          # Tauri 的 GTK3、proc-macro-error 和 unic-* 依赖仍有维护状态警告。
+          # gtk 0.18 还依赖 glib 0.18，项目未调用 RUSTSEC-2024-0429 涉及的 VariantStrIter。
+          # 升级 Tauri 后复查这些例外。新出现的漏洞仍会阻止发布。
+          ignore: RUSTSEC-2024-0413,RUSTSEC-2024-0416,RUSTSEC-2024-0412,RUSTSEC-2024-0418,RUSTSEC-2024-0411,RUSTSEC-2024-0417,RUSTSEC-2024-0414,RUSTSEC-2024-0415,RUSTSEC-2024-0420,RUSTSEC-2024-0419,RUSTSEC-2024-0370,RUSTSEC-2025-0081,RUSTSEC-2025-0075,RUSTSEC-2025-0080,RUSTSEC-2025-0100,RUSTSEC-2025-0098,RUSTSEC-2024-0429
