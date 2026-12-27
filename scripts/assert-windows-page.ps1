@@ -82,6 +82,11 @@ function Read-DshPage {
             ($_.Name -match '(?i)(describe.*(?:build|task)|what can i help|描述.*(?:构建|内容)|选择工作区|select.*workspace)' -or
              ($_.Width -ge 200 -and $_.Height -ge 60))
         }
+        # Newer DSH versions shorten group headings to "Built-in" and
+        # "Installed". Require the plugin manager's Add action alongside them.
+        $pluginList = ($names -match '(?i)(built.?in plug|installed plug|内置插件|已安装插件)') -or
+            (($names -match '^(Add plugin|添加插件)$') -and
+             ($names -match '^(Built-in|Installed|内置|已安装)$'))
         $kind = 'loading'
         $accountDialogNodes = @()
         if (($names -match '^(Get started|开始使用)$') -and
@@ -97,8 +102,7 @@ function Read-DshPage {
             # IsOffscreen does not detect modal occlusion. Do not count the
             # visible-to-UIA sidebar/editor underneath an unhandled dialog.
             $kind = 'blocked-dialog'
-        } elseif (($names -match '^(Plugins|插件)$') -and
-            ($names -match '(?i)(built.?in plug|installed plug|内置插件|已安装插件)')) {
+        } elseif (($names -match '^(Plugins|插件)$') -and $pluginList) {
             $kind = 'plugins'
         } elseif (($names -match '^(New (session|chat)|新(建)?(会话|对话))$') -and
             $composer) {
