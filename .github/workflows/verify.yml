@@ -18,6 +18,10 @@ on:
         description: 回放第几次尝试（留空时查看最近一次）
         required: false
         type: string
+      artifact_ids:
+        description: 可选，与 run_id 一起传入四个安装包产物 ID（逗号分隔），独立核对 12 个附件
+        required: false
+        type: string
 
 concurrency:
   group: verify-${{ github.ref }}-${{ github.event_name }}-${{ inputs.warm-cache || false }}-${{ inputs.run_id }}-${{ inputs.attempt }}
@@ -32,16 +36,16 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
-      (github.event_name == 'workflow_dispatch' && !inputs.warm-cache && inputs.run_id == '')
+      (github.event_name == 'workflow_dispatch' && !inputs.warm-cache && inputs.run_id == '' && inputs.artifact_ids == '')
     permissions:
       contents: read
       checks: write
     uses: ./.github/workflows/quality.yml
 
   inspect-release:
-    if: github.event_name == 'workflow_dispatch' && inputs.run_id != ''
+    if: github.event_name == 'workflow_dispatch' && (inputs.run_id != '' || inputs.artifact_ids != '')
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       actions: read
       checks: read
@@ -63,6 +67,41 @@ jobs:
             args+=(--attempt "$RELEASE_ATTEMPT")
           fi
           python3 scripts/retry-release.py "${args[@]}"
+      # This read-only diagnostic never satisfies the publishing gate.
+      - name: Bind four artifact IDs to the selected Release
+        if: inputs.artifact_ids != ''
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          IDS: ${{ inputs.artifact_ids }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$IDS" =~ ^[0-9]+(,[0-9]+){3}$ ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.head_repository.full_name == $repo and .path == ".github/workflows/release.yml"' <<< "$run"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
+            jq -e --arg ids "$IDS" '
+              ($ids | split(",")) as $selected |
+              [.artifacts[] | select(.expired == false and (.id | tostring | IN($selected[]))) | .id] | unique | length == 4'
+          sha=$(jq -r .head_sha <<< "$run")
+          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/src-tauri/tauri.conf.json?ref=$sha" -H 'Accept: application/vnd.github.raw+json' | jq -er .version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+[-+.0-9A-Za-z]*$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          printf 'Release run %s · commit `%s` · artifacts `%s`\n' "$RUN_ID" "$sha" "$IDS" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v8
+        if: inputs.artifact_ids != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          artifact-ids: ${{ inputs.artifact_ids }}
+          path: ${{ runner.temp }}/release-files
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify downloaded installers and ZIPs
+        if: inputs.artifact_ids != ''
+        env:
+          APP_VERSION: ${{ steps.source.outputs.version }}
+        run: python3 scripts/release-artifacts.py verify "$APP_VERSION" "$RUNNER_TEMP/release-files"
 
   # Linux x64 已由 quality 的 cargo test 编译并实际执行。
   cross-platform:
