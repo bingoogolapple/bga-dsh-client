@@ -22,13 +22,14 @@ on:
         description: 可选，与 run_id 一起传入四个安装包产物 ID（逗号分隔），独立核对 12 个附件
         required: false
         type: string
-      check_arm:
-        description: 在 xcode-27 上诊断本分支的 Apple Silicon 安装包（需要 run_id 和 artifact_ids）
-        type: boolean
-        default: false
+      arm_smoke_runner:
+        description: 在指定镜像上诊断本分支的 Apple Silicon 安装包（需要 run_id 和 artifact_ids）
+        type: choice
+        options: [skip, macos-15, macos-26, xcode-27]
+        default: skip
 
 concurrency:
-  group: verify-${{ github.ref }}-${{ github.event_name }}-${{ inputs.warm-cache || false }}-${{ inputs.run_id }}-${{ inputs.attempt }}
+  group: verify-${{ github.ref }}-${{ github.event_name }}-${{ inputs.warm-cache || false }}-${{ inputs.run_id }}-${{ inputs.attempt }}-${{ inputs.arm_smoke_runner }}
   # 避免后续无依赖变化的提交取消 main 上正在进行的预热。
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
@@ -40,14 +41,14 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
-      (github.event_name == 'workflow_dispatch' && !inputs.warm-cache && !inputs.check_arm && inputs.run_id == '' && inputs.artifact_ids == '')
+      (github.event_name == 'workflow_dispatch' && !inputs.warm-cache && inputs.arm_smoke_runner == 'skip' && inputs.run_id == '' && inputs.artifact_ids == '')
     permissions:
       contents: read
       checks: write
     uses: ./.github/workflows/quality.yml
 
   inspect-release:
-    if: github.event_name == 'workflow_dispatch' && (inputs.run_id != '' || inputs.artifact_ids != '' || inputs.check_arm)
+    if: github.event_name == 'workflow_dispatch' && (inputs.run_id != '' || inputs.artifact_ids != '' || inputs.arm_smoke_runner != 'skip')
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     outputs:
@@ -77,13 +78,13 @@ jobs:
           python3 scripts/retry-release.py "${args[@]}"
       # This read-only diagnostic never satisfies the publishing gate.
       - name: Bind four artifact IDs to the selected Release
-        if: inputs.artifact_ids != '' || inputs.check_arm
+        if: inputs.artifact_ids != '' || inputs.arm_smoke_runner != 'skip'
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.run_id }}
           IDS: ${{ inputs.artifact_ids }}
-          CHECK_ARM: ${{ inputs.check_arm }}
+          CHECK_ARM: ${{ inputs.arm_smoke_runner != 'skip' }}
         run: |
           [[ "$RUN_ID" =~ ^[0-9]+$ && "$IDS" =~ ^[0-9]+(,[0-9]+){3}$ ]]
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
@@ -123,8 +124,8 @@ jobs:
 
   check-arm:
     needs: inspect-release
-    if: inputs.check_arm && needs.inspect-release.outputs.arm_id != ''
-    runs-on: xcode-27
+    if: needs.inspect-release.outputs.arm_id != ''
+    runs-on: ${{ inputs.arm_smoke_runner == 'xcode-27' && 'xcode-27' || inputs.arm_smoke_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 30
     permissions:
       contents: read
