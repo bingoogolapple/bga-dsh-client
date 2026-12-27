@@ -46,3 +46,44 @@ with TemporaryDirectory() as tmp:
     item.symlink_to(other)
     reject(directory, "symlink")
 PY
+
+# Exercise DMG retries on Linux without a disk image tool or real delays.
+export DMG_TEST_DIR
+DMG_TEST_DIR=$(mktemp -d)
+trap 'rm -rf "$DMG_TEST_DIR"' EXIT
+export PATH="$DMG_TEST_DIR:$PATH"
+printf '#!/bin/sh\nexit 0\n' > "$DMG_TEST_DIR/sleep"
+cat > "$DMG_TEST_DIR/hdiutil" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+[[ $1 == create ]]
+log="$DMG_TEST_DIR/$SCENARIO"
+printf x >> "$log"
+printf partial > "${!#}"
+case "$SCENARIO" in
+  transient)
+    if [[ $(cat "$log") == xx ]]; then
+      printf complete > "${!#}"
+      exit 0
+    fi
+    echo 'hdiutil: create failed - Resource busy'
+    ;;
+  persistent) echo 'hdiutil: create failed - Resource busy' >&2 ;;
+  other) echo 'hdiutil: create failed - Permission denied' >&2 ;;
+esac
+exit 1
+MOCK
+chmod +x "$DMG_TEST_DIR/"{sleep,hdiutil}
+
+output="$DMG_TEST_DIR/output.dmg"
+SCENARIO=transient bash scripts/create-dmg.sh "$output" -format UDZO
+[[ $(cat "$DMG_TEST_DIR/transient") == xx && $(cat "$output") == complete ]]
+rm "$output"
+for scenario in persistent other; do
+  if SCENARIO=$scenario bash scripts/create-dmg.sh "$output" -format UDZO; then
+    echo "Unexpected DMG success for $scenario" >&2
+    exit 1
+  fi
+  [[ ! -e "$output" ]]
+done
+[[ $(cat "$DMG_TEST_DIR/persistent") == xxx && $(cat "$DMG_TEST_DIR/other") == x ]]

@@ -61,8 +61,8 @@ build_staged_macos_dmg() (
   fi
   run_timed "$variant / stage app" stage_macos_app "$app" "$staging"
   run_timed "$variant / codesign verify" codesign --verify --strict "$staging/payload/$app_name"
-  run_timed "$variant / hdiutil create (${image_args[1]})" hdiutil create -srcfolder "$staging/payload" \
-    -volname "$product" -fs HFS+ "${image_args[@]}" "$staging/$dmg"
+  run_timed "$variant / hdiutil create (${image_args[1]})" bash scripts/create-dmg.sh "$staging/$dmg" \
+    -srcfolder "$staging/payload" -volname "$product" -fs HFS+ "${image_args[@]}"
   run_timed "$variant / hdiutil verify" hdiutil verify "$staging/$dmg"
   printf '[build-release] %s DMG bytes=%s\n' "$variant" "$(stat -f %z "$staging/$dmg")"
   mv "$staging/payload/$app_name" "$staging/$dmg" "$out_dir/"
