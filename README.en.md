@@ -250,7 +250,7 @@ Releases go through GitHub Releases, flow:
 ### Release caches and recovery
 
 - Pushes to `develop` run Linux checks. Pull requests targeting `main` also compile for the other three platforms. Changes to build inputs on `main` warm the release caches. To warm them manually, run `gh workflow run verify.yml --ref main -f warm-cache=true` and wait for completion before pushing the tag.
-- **Retry Release runner failures** handles trusted release tags and manual runs on `main`. It requests up to two targeted retries when GitHub confirms all failures were caused by a disconnected or unassigned hosted runner and publishing has not started. Cold-start retries reuse the same installers. Apple Silicon cold starts use `macos-15`, try `macos-26` on the second attempt and return to `macos-15` on the third.
+- **Retry Release runner failures** handles trusted release tags and manual runs on `main`. It requests up to two targeted retries when GitHub confirms all failures were caused by a disconnected or unassigned hosted runner and publishing has not started. Cold-start retries reuse the same installers. Apple Silicon uses `xcode-27` for builds and `macos-15` for cold starts. The second attempt uses `macos-15` and `macos-26` respectively, then the third returns to the original images. For a manual run, add `-f arm_build_runner=macos-15` to reverse the build image order.
 - To review a decision without rerunning any jobs, use `gh workflow run verify.yml --ref main -f run_id=52068361376 -f attempt=4`. Omit `attempt` for the latest attempt. Inspect the logs for failed tests, audits or artifact checks.
 
 Users always download the latest version from the [Releases](../../releases/latest) page.

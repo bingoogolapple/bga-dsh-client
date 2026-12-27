@@ -77,7 +77,7 @@ jobs:
             target: x86_64-apple-darwin
           - os: windows-2025
             target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'xcode-27' && github.run_attempt == '2' && 'macos-15' || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
@@ -134,7 +134,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [xcode-27, macos-26-intel, ubuntu-26.04, windows-2025]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'xcode-27' && github.run_attempt == '2' && 'macos-15' || matrix.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7.0.1

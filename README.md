@@ -250,7 +250,7 @@ gh workflow run verify-dsh-startup.yml --ref develop -f dsh_version=''
 ### 发布缓存与故障恢复
 
 - `develop` 推送运行 Linux 快速检查，目标为 `main` 的 PR 还会编译另外三个平台。`main` 上的依赖或构建配置变化会触发缓存预热。也可以在打标签前运行 `gh workflow run verify.yml --ref main -f warm-cache=true`，等预热完成后再推标签。
-- **Retry Release runner failures** 只处理受信任的标签发布和 `main` 手动试跑。GitHub 明确报告运行器失联或未分配、所有失败均属于此类且发布步骤尚未开始时，最多自动重试两次。冷启动重试复用安装包，Apple Silicon 冷启动首选 `macos-15`，第 2 次尝试换用 `macos-26`，第 3 次回到 `macos-15`。
+- **Retry Release runner failures** 只处理受信任的标签发布和 `main` 手动试跑。GitHub 明确报告运行器失联或未分配、所有失败均属于此类且发布步骤尚未开始时，最多自动重试两次。冷启动重试复用安装包，Apple Silicon 构建首选 `xcode-27`，冷启动首选 `macos-15`。第 2 次尝试分别换用 `macos-15` 和 `macos-26`，第 3 次回到首选镜像。手动试跑可加 `-f arm_build_runner=macos-15` 调换构建镜像顺序。
 - 用 `gh workflow run verify.yml --ref main -f run_id=52068361376 -f attempt=4` 只读回放某次判定，省略 `attempt` 则查看最新一次。实际测试、审计或附件检查失败需要排查日志。详见[发布失败处理](docs/RETAG.md)。
 
 使用者始终从 [Releases](../../releases/latest) 页面下载最新版本。

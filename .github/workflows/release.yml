@@ -6,6 +6,11 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      arm_build_runner:
+        description: Apple Silicon 构建镜像（默认 xcode-27，容量不足时可选 macos-15）
+        type: choice
+        options: [xcode-27, macos-15]
+        default: xcode-27
       repeat_windows_plain:
         description: 在三个独立 Windows runner 上验证同一个普通版安装包
         type: boolean
@@ -83,7 +88,8 @@ jobs:
     uses: ./.github/workflows/release-platform.yml
     with:
       platform: macos_arm
-      build_runner: xcode-27
+      # Only the two supported ARM images can be selected, even via API.
+      build_runner: ${{ (inputs.arm_build_runner == 'macos-15') != (github.run_attempt == '2') && 'macos-15' || 'xcode-27' }}
       smoke_runner: macos-15
       app_version: ${{ needs.prepare.outputs.app_version }}
       node_ver: ${{ needs.prepare.outputs.node_ver }}
