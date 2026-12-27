@@ -22,6 +22,10 @@ on:
         description: 可选，与 run_id 一起传入四个安装包产物 ID（逗号分隔），独立核对 12 个附件
         required: false
         type: string
+      check_arm:
+        description: 在 xcode-27 上诊断本分支的 Apple Silicon 安装包（需要 run_id 和 artifact_ids）
+        type: boolean
+        default: false
 
 concurrency:
   group: verify-${{ github.ref }}-${{ github.event_name }}-${{ inputs.warm-cache || false }}-${{ inputs.run_id }}-${{ inputs.attempt }}
@@ -36,16 +40,20 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
-      (github.event_name == 'workflow_dispatch' && !inputs.warm-cache && inputs.run_id == '' && inputs.artifact_ids == '')
+      (github.event_name == 'workflow_dispatch' && !inputs.warm-cache && !inputs.check_arm && inputs.run_id == '' && inputs.artifact_ids == '')
     permissions:
       contents: read
       checks: write
     uses: ./.github/workflows/quality.yml
 
   inspect-release:
-    if: github.event_name == 'workflow_dispatch' && (inputs.run_id != '' || inputs.artifact_ids != '')
+    if: github.event_name == 'workflow_dispatch' && (inputs.run_id != '' || inputs.artifact_ids != '' || inputs.check_arm)
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    outputs:
+      arm_id: ${{ steps.source.outputs.arm_id }}
+      source_sha: ${{ steps.source.outputs.source_sha }}
+      version: ${{ steps.source.outputs.version }}
     permissions:
       actions: read
       checks: read
@@ -69,21 +77,31 @@ jobs:
           python3 scripts/retry-release.py "${args[@]}"
       # This read-only diagnostic never satisfies the publishing gate.
       - name: Bind four artifact IDs to the selected Release
-        if: inputs.artifact_ids != ''
+        if: inputs.artifact_ids != '' || inputs.check_arm
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.run_id }}
           IDS: ${{ inputs.artifact_ids }}
+          CHECK_ARM: ${{ inputs.check_arm }}
         run: |
           [[ "$RUN_ID" =~ ^[0-9]+$ && "$IDS" =~ ^[0-9]+(,[0-9]+){3}$ ]]
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
           jq -e --arg repo "$GITHUB_REPOSITORY" '.head_repository.full_name == $repo and .path == ".github/workflows/release.yml"' <<< "$run"
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
-            jq -e --arg ids "$IDS" '
+          selected=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
+            jq --arg ids "$IDS" '
               ($ids | split(",")) as $selected |
-              [.artifacts[] | select(.expired == false and (.id | tostring | IN($selected[]))) | .id] | unique | length == 4'
+              [.artifacts[] | select(.expired == false and (.id | tostring | IN($selected[])))]')
+          jq -e 'map(.id) | unique | length == 4' <<< "$selected"
           sha=$(jq -r .head_sha <<< "$run")
+          if [[ "$CHECK_ARM" == true ]]; then
+            # Execute only installers from manual Release runs of this same branch.
+            [[ "$GITHUB_REF_TYPE" == branch ]]
+            jq -e --arg branch "$GITHUB_REF_NAME" '.event == "workflow_dispatch" and .head_branch == $branch' <<< "$run"
+            arm_id=$(jq -er '[.[] | select(.name | test("^release-(xcode-27|macos-15)-[0-9]+$"))] | if length == 1 then .[0].id else error("Expected one ARM installer artifact") end' <<< "$selected")
+            echo "arm_id=$arm_id" >> "$GITHUB_OUTPUT"
+            echo "source_sha=$sha" >> "$GITHUB_OUTPUT"
+          fi
           version=$(gh api "repos/$GITHUB_REPOSITORY/contents/src-tauri/tauri.conf.json?ref=$sha" -H 'Accept: application/vnd.github.raw+json' | jq -er .version)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+[-+.0-9A-Za-z]*$ ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -102,6 +120,58 @@ jobs:
         env:
           APP_VERSION: ${{ steps.source.outputs.version }}
         run: python3 scripts/release-artifacts.py verify "$APP_VERSION" "$RUNNER_TEMP/release-files"
+
+  check-arm:
+    needs: inspect-release
+    if: inputs.check_arm && needs.inspect-release.outputs.arm_id != ''
+    runs-on: xcode-27
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [plain, bundled]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.inspect-release.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          artifact-ids: ${{ needs.inspect-release.outputs.arm_id }}
+          path: release-files
+          digest-mismatch: error
+      - name: Read runtime versions from the original commit
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          sed -nE "s/^const NODE_VER = '([^']+)'$/NODE_VERSION=\1/p; s/^const DSH_VERSION = '([^']+)'$/BUNDLED_DSH_VERSION=\1/p" scripts/bundle-runtime.mjs >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v7
+        if: matrix.variant == 'plain'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Verify the original DMG, ZIP and rendered page
+        env:
+          APP_VERSION: ${{ needs.inspect-release.outputs.version }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          suffix=""
+          if [[ "$VARIANT" == bundled ]]; then suffix="-bundled"; fi
+          dmg="$PWD/release-files/DeepSeekHarness_${APP_VERSION}_aarch64${suffix}.dmg"
+          zip="$PWD/release-files/DeepSeek-Harness${suffix}-aarch64-v${APP_VERSION}.zip"
+          bash scripts/smoke-macos-installer.sh "$dmg" "$APP_VERSION" "$GITHUB_WORKSPACE/screenshots/arm-$VARIANT.png" "$VARIANT" "$zip"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: inspect-arm-${{ matrix.variant }}-${{ github.run_attempt }}
+          path: screenshots/
+          retention-days: 14
+          if-no-files-found: error
 
   # Linux x64 已由 quality 的 cargo test 编译并实际执行。
   cross-platform:
